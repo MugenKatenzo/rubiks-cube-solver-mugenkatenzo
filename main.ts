@@ -12,7 +12,7 @@ const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 /** Total search nodes for the whole set; tuned so the run stays well inside the wall. */
-const TOTAL_NODES = 300_000_000;
+const TOTAL_NODES = 660_000_000;
 
 initTables();
 const ids = readdirSync(I).sort();

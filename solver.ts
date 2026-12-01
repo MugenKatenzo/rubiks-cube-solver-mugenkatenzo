@@ -62,6 +62,26 @@ function multiplyInPlace(c: Cubie, m: { cp: ArrayLike<number>; co: ArrayLike<num
   c.cp = cp; c.co = co; c.ep = ep; c.eo = eo;
 }
 
+/** multiplyInPlace with preallocated scratch buffers: the same state transition with no
+ *  per-call allocation, for the hot path that applies a whole phase-1 path per candidate. */
+const SCRATCH = {
+  cp: new Uint8Array(8), co: new Uint8Array(8), ep: new Uint8Array(12), eo: new Uint8Array(12),
+};
+function multiplyScratch(c: Cubie, m: { cp: ArrayLike<number>; co: ArrayLike<number>; ep: ArrayLike<number>; eo: ArrayLike<number> }): void {
+  const { cp, co, ep, eo } = SCRATCH;
+  for (let to = 0; to < 8; to++) {
+    const from = m.cp[to];
+    cp[to] = c.cp[from];
+    co[to] = (c.co[from] + m.co[to]) % 3;
+  }
+  for (let to = 0; to < 12; to++) {
+    const from = m.ep[to];
+    ep[to] = c.ep[from];
+    eo[to] = (c.eo[from] + m.eo[to]) % 2;
+  }
+  c.cp.set(cp); c.co.set(co); c.ep.set(ep); c.eo.set(eo);
+}
+
 /** The 18 moves as cubie transforms: MOVES[m] applies face (m / 3) with power (m % 3). */
 const MOVES: Cubie[] = (() => {
   const out: Cubie[] = [];
@@ -322,43 +342,64 @@ interface Tables {
   slicePermMove: Uint8Array;
   sliceTwist: Uint8Array;
   sliceFlip: Uint8Array;
+  twistFlip: Uint8Array;
   cpermSlice: Uint8Array;
   epermSlice: Uint8Array;
 }
 
 let T: Tables | null = null;
 
+const ID_CP = [0, 1, 2, 3, 4, 5, 6, 7];
+const ID_EP = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+const ZERO8 = [0, 0, 0, 0, 0, 0, 0, 0];
+const ZERO12 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/** BASIC moves restricted to one cubie kind, for table building. The other kind stays at
+ *  the identity throughout table building (each set* touches only its own coordinate), so
+ *  an identity move for it is exactly what the original self-referential multiply did. */
+const BASIC_CORNERS = BASIC.map((b) => ({ cp: b.cp, co: b.co, ep: ID_EP, eo: ZERO12 }));
+const BASIC_EDGES = BASIC.map((b) => ({ cp: ID_CP, co: ZERO8, ep: b.ep, eo: b.eo }));
+
 function buildMoveTable(size: number, set: (c: Cubie, v: number) => void, get: (c: Cubie) => number, corners: boolean): Uint16Array {
   const table = new Uint16Array(size * 18);
   const cube = solvedCubie();
+  const basic = corners ? BASIC_CORNERS : BASIC_EDGES;
   for (let i = 0; i < size; i++) {
     set(cube, i);
     for (let j = 0; j < 6; j++) {
       for (let k = 0; k < 3; k++) {
-        if (corners) multiplyInPlace(cube, { cp: BASIC[j].cp, co: BASIC[j].co, ep: cube.ep, eo: cube.eo });
-        else multiplyInPlace(cube, { cp: cube.cp, co: cube.co, ep: BASIC[j].ep, eo: BASIC[j].eo });
+        multiplyScratch(cube, basic[j]);
         table[i * 18 + j * 3 + k] = get(cube);
       }
-      if (corners) multiplyInPlace(cube, { cp: BASIC[j].cp, co: BASIC[j].co, ep: cube.ep, eo: cube.eo });
-      else multiplyInPlace(cube, { cp: cube.cp, co: cube.co, ep: BASIC[j].ep, eo: BASIC[j].eo });
+      multiplyScratch(cube, basic[j]);
     }
   }
   return table;
 }
 
-function bfsPruning(size: number, moves: number[], next: (i: number, m: number) => number): Uint8Array {
+/** BFS distances over a product coordinate a x b: state i packs a * sizeB + b, and each
+ *  move acts through the two factor move tables. Unpacking once per state (instead of once
+ *  per state-move pair) keeps init fast; BFS distances do not depend on visit order. */
+function bfsPair(sizeA: number, sizeB: number, moveA: ArrayLike<number>, moveB: ArrayLike<number>, moves: number[]): Uint8Array {
+  const size = sizeA * sizeB;
   const table = new Uint8Array(size).fill(255);
   table[0] = 0;
-  let done = 1;
-  for (let depth = 0; done < size; depth++) {
-    for (let i = 0; i < size; i++) {
-      if (table[i] !== depth) continue;
-      for (const m of moves) {
-        const j = next(i, m);
-        if (table[j] === 255) {
-          table[j] = depth + 1;
-          done++;
-        }
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  queue[tail++] = 0;
+  while (head < tail) {
+    const i = queue[head++];
+    const d = table[i] + 1;
+    const a = (i / sizeB) | 0;
+    const b = i - a * sizeB;
+    const aRow = a * 18;
+    const bRow = b * 18;
+    for (let k = 0; k < moves.length; k++) {
+      const m = moves[k];
+      const j = moveA[aRow + m] * sizeB + moveB[bRow + m];
+      if (table[j] === 255) {
+        table[j] = d;
+        queue[tail++] = j;
       }
     }
   }
@@ -380,35 +421,46 @@ export function initTables(): void {
       setSlicePerm(cube, i);
       for (let j = 0; j < 6; j++) {
         for (let k = 0; k < 3; k++) {
-          multiplyInPlace(cube, { cp: cube.cp, co: cube.co, ep: BASIC[j].ep, eo: BASIC[j].eo });
+          multiplyScratch(cube, BASIC_EDGES[j]);
           slicePermTable[i * 18 + j * 3 + k] = getSlicePerm(cube);
         }
-        multiplyInPlace(cube, { cp: cube.cp, co: cube.co, ep: BASIC[j].ep, eo: BASIC[j].eo });
+        multiplyScratch(cube, BASIC_EDGES[j]);
       }
     }
   }
+  // Joint twist x flip distances for phase 1 (ignores the slice): a third bound that is
+  // often the binding one, since corner twist and edge flip interact under every move.
+  const twistFlip = (() => {
+    const size = N_TWIST * N_FLIP;
+    const table = new Uint8Array(size).fill(255);
+    table[0] = 0;
+    const queue = new Int32Array(size);
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = 0;
+    while (head < tail) {
+      const cur = queue[head++];
+      const d = table[cur] + 1;
+      const twist = (cur / N_FLIP) | 0;
+      const flip = cur % N_FLIP;
+      const tRow = twist * 18;
+      const fRow = flip * 18;
+      for (let m = 0; m < 18; m++) {
+        const nxt = twistMove[tRow + m] * N_FLIP + flipMove[fRow + m];
+        if (table[nxt] === 255) {
+          table[nxt] = d;
+          queue[tail++] = nxt;
+        }
+      }
+    }
+    return table;
+  })();
   const all = Array.from({ length: 18 }, (_, m) => m);
-  const sliceTwist = bfsPruning(N_TWIST * N_SLICE, all, (i, m) => {
-    const twist = (i / N_SLICE) | 0;
-    const slice = i % N_SLICE;
-    return twistMove[twist * 18 + m] * N_SLICE + sliceMove[slice * 18 + m];
-  });
-  const sliceFlip = bfsPruning(N_FLIP * N_SLICE, all, (i, m) => {
-    const flip = (i / N_SLICE) | 0;
-    const slice = i % N_SLICE;
-    return flipMove[flip * 18 + m] * N_SLICE + sliceMove[slice * 18 + m];
-  });
-  const cpermSlice = bfsPruning(N_CPERM * N_SLICEPERM, MOVES2, (i, m) => {
-    const cperm = (i / N_SLICEPERM) | 0;
-    const sp = i % N_SLICEPERM;
-    return cpermMove[cperm * 18 + m] * N_SLICEPERM + slicePermTable[sp * 18 + m];
-  });
-  const epermSlice = bfsPruning(N_EPERM * N_SLICEPERM, MOVES2, (i, m) => {
-    const eperm = (i / N_SLICEPERM) | 0;
-    const sp = i % N_SLICEPERM;
-    return epermMove[eperm * 18 + m] * N_SLICEPERM + slicePermTable[sp * 18 + m];
-  });
-  T = { twistMove, flipMove, sliceMove, cpermMove, epermMove, slicePermMove: slicePermTable, sliceTwist, sliceFlip, cpermSlice, epermSlice };
+  const sliceTwist = bfsPair(N_TWIST, N_SLICE, twistMove, sliceMove, all);
+  const sliceFlip = bfsPair(N_FLIP, N_SLICE, flipMove, sliceMove, all);
+  const cpermSlice = bfsPair(N_CPERM, N_SLICEPERM, cpermMove, slicePermTable, MOVES2);
+  const epermSlice = bfsPair(N_EPERM, N_SLICEPERM, epermMove, slicePermTable, MOVES2);
+  T = { twistMove, flipMove, sliceMove, cpermMove, epermMove, slicePermMove: slicePermTable, sliceTwist, sliceFlip, twistFlip, cpermSlice, epermSlice };
 }
 
 // ------------------------------------------------------------------ views
@@ -550,9 +602,11 @@ export interface Budget { left: number }
 
 /** Safety caps inside one tightening pass: they bind only on pathological trees (measured
  *  phase-2 attempts finish far below the cap), and tripping one moves the search on to the
- *  next depth or solution instead of stopping the view. */
-const P2_ATTEMPT_NODES = 300_000;
-const P1_NODES_PER_DEPTH = 2_500_000;
+ *  next depth or solution instead of stopping the view. The values come out of the v2
+ *  tuning round: a deep per-depth phase-1 cap, because the wins come from single views
+ *  allowed to dig all the way to depth 13, and a phase-2 attempt cap ten times v1's. */
+const P2_ATTEMPT_NODES = 3_000_000;
+const P1_NODES_PER_DEPTH = 25_000_000;
 /** Phase 1 deeper than this never pays: its solutions leave phase 2 too little room. */
 const D1_CAP = 13;
 
@@ -561,7 +615,7 @@ const D1_CAP = 13;
  * in whatever depth it needs, no per-attempt caps): the reliable way to a first answer of
  * at most ~24 moves, used before any tightening.
  */
-function firstSolution(cube: Cubie, budget: Budget): { moves: number[]; len: number } | null {
+export function firstSolution(cube: Cubie, budget: Budget): { moves: number[]; len: number } | null {
   const t = T as Tables;
   const flip0 = getFlip(cube);
   const twist0 = getTwist(cube);
@@ -571,7 +625,7 @@ function firstSolution(cube: Cubie, budget: Budget): { moves: number[]; len: num
   let hit: { moves: number[]; len: number } | null = null;
 
   const dist1 = (flip: number, twist: number, slice: number): number =>
-    Math.max(t.sliceFlip[flip * N_SLICE + slice], t.sliceTwist[twist * N_SLICE + slice]);
+    Math.max(t.sliceFlip[flip * N_SLICE + slice], t.sliceTwist[twist * N_SLICE + slice], t.twistFlip[twist * N_FLIP + flip]);
   const dist2 = (cperm: number, eperm: number, sp: number): number =>
     Math.max(t.cpermSlice[cperm * N_SLICEPERM + sp], t.epermSlice[eperm * N_SLICEPERM + sp]);
 
@@ -589,9 +643,10 @@ function firstSolution(cube: Cubie, budget: Budget): { moves: number[]; len: num
     return false;
   }
 
+  const after: Cubie = solvedCubie();
   function startPhase2(d1: number): void {
-    const after = cloneCubie(cube);
-    for (let i = 0; i < d1; i++) multiplyInPlace(after, MOVES[path[i]]);
+    after.cp.set(cube.cp); after.co.set(cube.co); after.ep.set(cube.ep); after.eo.set(cube.eo);
+    for (let i = 0; i < d1; i++) multiplyScratch(after, MOVES[path[i]]);
     const cperm = getCperm(after);
     const eperm = getEperm(after);
     const sp = getSlicePerm(after);
@@ -634,6 +689,10 @@ function firstSolution(cube: Cubie, budget: Budget): { moves: number[]; len: num
  */
 function searchView(cube: Cubie, budget: Budget, limit: number): { moves: number[]; len: number } | null {
   const t = T as Tables;
+  const SF = t.sliceFlip, ST = t.sliceTwist, TF = t.twistFlip;
+  const CSM = t.cpermMove, ESM = t.epermMove, SPM = t.slicePermMove;
+  const CS = t.cpermSlice, ES = t.epermSlice;
+  const FMv = t.flipMove, TMv = t.twistMove, SMv = t.sliceMove;
   const flip0 = getFlip(cube);
   const twist0 = getTwist(cube);
   const slice0 = getSlice(cube);
@@ -644,9 +703,9 @@ function searchView(cube: Cubie, budget: Budget, limit: number): { moves: number
   let bestMoves: number[] | null = null;
 
   const dist1 = (flip: number, twist: number, slice: number): number =>
-    Math.max(t.sliceFlip[flip * N_SLICE + slice], t.sliceTwist[twist * N_SLICE + slice]);
+    Math.max(SF[flip * N_SLICE + slice], ST[twist * N_SLICE + slice], TF[twist * N_FLIP + flip]);
   const dist2 = (cperm: number, eperm: number, sp: number): number =>
-    Math.max(t.cpermSlice[cperm * N_SLICEPERM + sp], t.epermSlice[eperm * N_SLICEPERM + sp]);
+    Math.max(CS[cperm * N_SLICEPERM + sp], ES[eperm * N_SLICEPERM + sp]);
 
   /** Phase 2 at one exact depth, under its own node cap. 1 = found, 0 = none, -1 = capped. */
   function phase2(depth: number, togo: number, cperm: number, eperm: number, sp: number, last: number, cap: { left: number }): number {
@@ -659,7 +718,7 @@ function searchView(cube: Cubie, budget: Budget, limit: number): { moves: number
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      const r = phase2(depth + 1, togo - 1, t.cpermMove[cperm * 18 + m], t.epermMove[eperm * 18 + m], t.slicePermMove[sp * 18 + m], (m / 3) | 0, cap);
+      const r = phase2(depth + 1, togo - 1, CSM[cperm * 18 + m], ESM[eperm * 18 + m], SPM[sp * 18 + m], (m / 3) | 0, cap);
       if (r === 1) return 1;
       if (r === -1) capped = true;
       if (stop) return -1;
@@ -668,9 +727,10 @@ function searchView(cube: Cubie, budget: Budget, limit: number): { moves: number
   }
 
   /** Finishes one phase-1 solution (path[0..d1)) with the shortest beating phase 2. */
+  const after: Cubie = solvedCubie();
   function startPhase2(d1: number): void {
-    const after = cloneCubie(cube);
-    for (let i = 0; i < d1; i++) multiplyInPlace(after, MOVES[path[i]]);
+    after.cp.set(cube.cp); after.co.set(cube.co); after.ep.set(cube.ep); after.eo.set(cube.eo);
+    for (let i = 0; i < d1; i++) multiplyScratch(after, MOVES[path[i]]);
     const cperm = getCperm(after);
     const eperm = getEperm(after);
     const sp = getSlicePerm(after);
@@ -691,18 +751,24 @@ function searchView(cube: Cubie, budget: Budget, limit: number): { moves: number
   function enumerate1(depth: number, togo: number, flip: number, twist: number, slice: number, last: number, cap: { left: number }): void {
     if (--budget.left < 0) { stop = true; return; }
     if (--cap.left < 0) { depthStop = true; return; }
+    // dist1 inlined (the same max of the three tables) and move-table rows hoisted: this
+    // function is the hot loop of the whole search, called once per phase-1 node.
+    const d1v = Math.max(SF[flip * N_SLICE + slice], ST[twist * N_SLICE + slice], TF[twist * N_FLIP + flip]);
     if (togo === 0) {
-      if (dist1(flip, twist, slice) !== 0) return;
+      if (d1v !== 0) return;
       if (depth > 0 && IN_MOVES2[path[depth - 1]]) return;
       startPhase2(depth);
       return;
     }
-    if (dist1(flip, twist, slice) > togo) return;
+    if (d1v > togo) return;
     const next = NEXT1[last];
+    const fRow = flip * 18;
+    const tRow = twist * 18;
+    const sRow = slice * 18;
     for (let k = 0; k < next.length; k++) {
       const m = next[k];
       path[depth] = m;
-      enumerate1(depth + 1, togo - 1, t.flipMove[flip * 18 + m], t.twistMove[twist * 18 + m], t.sliceMove[slice * 18 + m], (m / 3) | 0, cap);
+      enumerate1(depth + 1, togo - 1, FMv[fRow + m], TMv[tRow + m], SMv[sRow + m], (m / 3) | 0, cap);
       if (stop || depthStop) return;
     }
   }
@@ -740,9 +806,12 @@ export function solveCube(facelets: string, budget: Budget, cap: number): number
     best.moves = first.back(firstHit.moves);
     best.len = firstHit.len;
   }
-  // Each view gets a fixed share of what is left, likeliest view first, so no single view
-  // can starve the others; unspent shares roll forward.
-  const SHARES = [0.4, 0.2, 0.15, 0.1, 0.075, 0.075];
+  // Each view gets a fixed share of what is left, so no single view can starve the others;
+  // unspent shares roll forward. The v2 tuning round rebalanced the shares away from v1's
+  // front-loaded profile: measured per-view spend showed the plain view saturates early,
+  // while the rotated and inverse views are where the deep wins hide, so views 1-3 now
+  // carry the largest shares.
+  const SHARES = [0.10, 0.22, 0.22, 0.22, 0.14, 0.10];
   for (let vi = 0; vi < views.length; vi++) {
     if (local.left <= 0 || best.len <= 14) break;
     const view = views[vi];
